@@ -19,7 +19,7 @@ const { buttons, agentsState, router } = vi.hoisted(() => ({
     agents: [] as unknown[],
     isLoading: false,
     isFetching: false,
-    error: null as unknown,
+    error: null as Error | null,
     isDisabled: false,
     refetch: vi.fn(),
   },
