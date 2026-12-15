@@ -98,7 +98,7 @@ test.describe("Pricing page — plans and positioning", () => {
       page.getByText(/30-day on-premise pilots convert to annual licences/i),
     ).toBeVisible();
     await expect(
-      page.getByRole("link", { name: "ALI LABS X" }),
+      page.getByRole("main").getByRole("link", { name: "ALI LABS X" }),
     ).toHaveAttribute("href", "https://www.alilabsx.com");
   });
 
