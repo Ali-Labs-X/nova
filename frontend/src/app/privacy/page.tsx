@@ -34,8 +34,9 @@ export default function PrivacyPage() {
             </h2>
             <p>
               This Privacy Policy explains what data Nova (&ldquo;the
-              Service&rdquo;), provided by ALI LABS X (PRIVATE) LIMITED, collects and how we
-              use it. We aim to collect only what we need to run the Service.
+              Service&rdquo;), provided by ALI LABS X (PRIVATE) LIMITED,
+              collects and how we use it. We aim to collect only what we need to
+              run the Service.
             </p>
           </section>
 

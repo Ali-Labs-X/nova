@@ -12,10 +12,9 @@ The infrastructure cutover (Compose project, containers, network and volumes, Po
 scripts/migrate-deerflow-to-nova.sh            # dry run (default): prints the plan, changes nothing
 ```
 
-The script backs up first and copies volumes rather than moving them; the old `deer-flow-*` volumes are never deleted, so rolling back means bringing the old project up again. See the script's `--help` and the rename entry in [NOVA_CHANGELOG.md](./NOVA_CHANGELOG.md).
+The script backs up first and copies volumes rather than moving them; the old `deer-flow-*` volumes are never deleted, so rolling back means bringing the old project up again. See the script's `--help` and the rename entry in [NOVA_CHANGELOG.md](../NOVA_CHANGELOG.md).
 
-
-### Claude Code Integration
+## Claude Code Integration
 
 ```bash
 npx skills add https://github.com/Ali-Labs-X/nova --skill claude-to-deerflow

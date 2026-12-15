@@ -230,7 +230,6 @@ Skills load progressively — only when needed. Slash activation: `/skill-name t
 
 No API keys required. `cd backend && uv sync --extra trading`.
 
-
 ### Sub-Agents
 
 Lead agent spawns sub-agents on the fly — scoped context, tools, termination conditions. Parallel when possible. Structured results synthesized into coherent output.
