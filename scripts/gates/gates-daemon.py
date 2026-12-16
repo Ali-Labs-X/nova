@@ -23,6 +23,10 @@ window the console applies (3x the declared interval in nova-ops/src/lib/gates.t
   ci     every  6 h    — the fast tier is ~35s of real CPU; more often than
                          this is noise, and the console has a Run button for
                          when you actually want it now
+  nova_bots every 10 min — the regression gate of a separate product on this
+                         host: a bundle rebuilt in memory plus a handful of
+                         local HTTP probes, both cheap and both worth doing
+                         more often than the CI tier
 
 Each producer runs in its own subprocess with a hard timeout, and a producer
 that fails or hangs never stops the others or the loop: a monitoring daemon
@@ -282,6 +286,31 @@ def build_producers() -> list[Producer]:
             ["scripts/inventory.py"],
             env_float("NOVA_GATE_INVENTORY_INTERVAL", 600),
             timeout_sec=120,
+        ),
+        # Nova Bots — a separate product on this host (~/Desktop/Nova-Bots),
+        # registered with Nova Ops but not part of Nova.
+        #
+        # The watchdog's P18_bots asks whether the product is *alive*. This
+        # gate asks whether it is still *itself*: the public edge serves the
+        # landing page with the wordmark, the front end and the portal answer,
+        # the engine's auth wall is up and the engine is published on the
+        # loopback only, the built bundle still matches its sources, the team
+        # state still parses and still has its Main Bot, the account store
+        # still has its tables, everything the deployment builds on is still
+        # pinned, and the units that bring it back after a reboot are still
+        # enabled.
+        #
+        # Read-only: it never writes into the product, never restarts
+        # anything and never prints a secret. Ten minutes — the bundle check
+        # rebuilds the client in memory (a second of CPU), everything else is
+        # a local HTTP probe.
+        Producer(
+            # Underscore, matching the status file name. The console card id
+            # is the same, so the two never drift apart.
+            "nova_bots",
+            ["scripts/gates/nova-bots-gate.py"],
+            env_float("NOVA_GATE_NOVA_BOTS_INTERVAL", 600),
+            timeout_sec=300,
         ),
         # Application job runner (nova-jobs): worker liveness, backlog,
         # dead-letter, via the gateway's admin summary. Two minutes: a dead
