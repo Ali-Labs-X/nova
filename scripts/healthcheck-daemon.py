@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """nova-healthcheck — supervisor watchdog for the local dev stack.
 
-Polls 12 probes every CYCLE_INTERVAL seconds and auto-fixes common breakage
+Polls 18 probes every CYCLE_INTERVAL seconds and auto-fixes common breakage
 so `pm2 list nova-healthcheck` is the operator's single pane of glass.
 
 Generic by design — this code knows nothing about specific upstream services.
@@ -35,6 +35,15 @@ Probes:
       returns HTTP 200 from the public edge. Auto-fix: sudo -n systemctl
       restart <first installed unit> — only when passwordless sudo works;
       otherwise it alerts and leaves the restart to the operator.
+  P18. Nova Bots — a separate product registered with Nova Ops (env-driven;
+       skipped unless NOVA_BOTS_ENABLED is set). Three layers: the engine
+       container (docker), the portal front door
+       (${NOVA_BOTS_PORTAL_URL:-http://127.0.0.1:13081/health,http://127.0.0.1:13082/health}
+       — a comma-separated list, the first URL that answers wins) and the
+       public edge (${NOVA_BOTS_PUBLIC_URL:-https://bots.alilabsx.com/}).
+       Auto-fix: systemctl --user restart nova-bots (container down) or
+       systemctl --user restart cloudflared-bots (edge down) — user units
+       only, never sudo.
 
 Auto-fixes (only safe, reversible ones):
   - Attestation drift → clear the hash dir (and run WATCHDOG_ATTESTATION_RESTART_CMD
@@ -52,6 +61,10 @@ Auto-fixes (only safe, reversible ones):
     and autoheal own container liveness in that window
   - P12 tunnel dead → sudo -n systemctl restart <unit> (alert only without sudo)
   - P16 host bridge dead → pm2 restart nova-host-bridge (start from ecosystem.config.js if missing)
+  - P18 Nova Bots → systemctl --user restart nova-bots (engine container down)
+    or systemctl --user restart cloudflared-bots (public edge down). A portal
+    outage alone is alerted, not repaired: the daemon does not own that
+    service.
 
 Status:
   - Exits 0 every cycle when all probes are GREEN.
@@ -66,6 +79,8 @@ Reads:
   - ${DIFY_HOST:-127.0.0.1}:${DIFY_PORT:-8088} for P11
   - ${CLOUDFLARE_TUNNEL_URL:-https://nova.alilabsx.com/health} for P12
   - ${WATCHDOG_ATTESTATION_BINARY_PATH} for P8 (skipped if unset)
+  - ${NOVA_BOTS_ENABLED}, ${NOVA_BOTS_CONTAINER}, ${NOVA_BOTS_PORTAL_URL} and
+    ${NOVA_BOTS_PUBLIC_URL} for P18 (skipped if unset)
   - ${HEALTHCHECK_CYCLE_DEADLINE_SEC:-60} hard deadline per cycle
 """
 
@@ -141,6 +156,32 @@ JOBS_CONTAINER = os.environ.get("NOVA_JOBS_CONTAINER", "nova-jobs")
 JOBS_WORKER_MAX_AGE_S = float(os.environ.get("NOVA_JOBS_WORKER_MAX_AGE_S", "90"))
 HOST_BRIDGE_BIND = os.environ.get("NOVA_HOST_BRIDGE_BIND", "172.17.0.1")
 HOST_BRIDGE_PORTS = tuple(int(p) for p in os.environ.get("NOVA_HOST_BRIDGE_PORTS", "18789 8080 4800 3008").split())
+
+# ---------------------------------------------------------------------------
+# Nova Bots
+# ---------------------------------------------------------------------------
+#
+# Nova Bots is a separate product that happens to share this host: its own
+# compose project (``nova-bots``), its own container and its own *user*
+# systemd units (nova-bots.service, nova-bots-portal.service,
+# cloudflared-bots.service). It is registered here so the ops layer can see
+# it — it is never a dependency: nothing in Nova reads Nova Bots, and Nova
+# Bots does not read Nova either.
+#
+# The probe therefore only observes things that exist with or without the Nova
+# stack: the container, the portal and the public hostname.
+BOTS_CONTAINER_DEFAULT = "nova-bots"
+# The portal listens on 13081 (its own default, NOVA_PORTAL_PORT). 13082 is
+# kept as a second candidate: the portal is still moving, and a probe that
+# only knew one of the two would be red for a portal that is up. The list is
+# comma-separated and the first URL that answers wins.
+BOTS_PORTAL_URLS_DEFAULT = "http://127.0.0.1:13081/health,http://127.0.0.1:13082/health"
+BOTS_PUBLIC_URL_DEFAULT = "https://bots.alilabsx.com/"
+#: The user units that own those layers. User units, so the repair never
+#: needs root and the daemon's privilege model stays exactly as it is.
+BOTS_CONTAINER_UNIT = "nova-bots"
+BOTS_TUNNEL_UNIT = "cloudflared-bots"
+BOTS_TUNNEL_TOKEN_DEFAULT = "~/.nova/cloudflared/token-bots"
 
 
 def disabled_probes() -> set[str]:
@@ -1199,6 +1240,160 @@ async def probe_tunnel(
 
 
 # ---------------------------------------------------------------------------
+# Nova Bots
+# ---------------------------------------------------------------------------
+#
+# The layer states of the most recent P18_bots probe. dispatch_fixes() runs
+# immediately after the probes within the same cycle, so the repair can act
+# on the same evidence instead of repeating the HTTP checks — the fixer is
+# synchronous and cannot await them.
+_bots_layers: dict = {}
+
+#: True once the portal has answered at least once. A portal that has never
+#: answered is a front end that is not deployed yet (yellow, masked); a portal
+#: that answered and then went away is an outage (red).
+_bots_portal_seen = False
+
+
+def _bots_enabled() -> bool:
+    """Is Nova Bots registered for this deployment?
+
+    This daemon is generic — it knows nothing about specific products — so
+    the probe is off unless the deployment says so. A probe for a product
+    that is not deployed here would sit red forever, and a permanently red
+    probe is exactly how an operator learns to ignore the dashboard (the
+    reason P14_searxng is skipped rather than failed).
+    """
+    raw = os.environ.get("NOVA_BOTS_ENABLED", "").strip().lower()
+    return raw not in ("", "0", "false", "no", "off")
+
+
+def _bots_container_state(name: str) -> tuple[bool | None, str]:
+    """(running, detail) for the Nova Bots engine container.
+
+    ``running`` is None when the container does not exist at all — the
+    product is not deployed on this host — which is a different thing from
+    "it exists but it is stopped", which is an outage.
+    """
+    try:
+        proc = subprocess.run(
+            [
+                "docker",
+                "inspect",
+                "--format",
+                "{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{end}}",
+                name,
+            ],
+            timeout=10,
+            capture_output=True,
+            text=True,
+        )
+    except (subprocess.TimeoutExpired, FileNotFoundError) as exc:
+        return None, f"docker inspect failed: {exc}"
+    if proc.returncode != 0:
+        return None, "container not found"
+    parts = proc.stdout.split()
+    status = parts[0] if parts else "unknown"
+    health = parts[1] if len(parts) > 1 else ""
+    return status == "running", f"{status}{'/' + health if health else ''}"
+
+
+async def _bots_fetch(url: str, timeout: float) -> tuple[int | None, str]:
+    """(status code, detail) for one URL. A None status means no answer."""
+    try:
+        async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
+            res = await client.get(url)
+        return res.status_code, f"HTTP {res.status_code}"
+    except Exception as e:  # noqa: BLE001 - any transport failure is the finding
+        return None, f"{type(e).__name__}: {e}"
+
+
+async def probe_bots() -> ProbeResult:
+    """Probe Nova Bots — the engine container, the portal and the public edge.
+
+    Three layers, each with its own owner:
+
+      1. the engine container — ``nova-bots.service`` (a user unit) owns it.
+         Down is red: the product itself is down.
+      2. the portal front door (``${NOVA_BOTS_PORTAL_URL}``, default
+         http://127.0.0.1:13081/health then :13082 — a comma-separated list,
+         the first URL that answers wins) — a service in front of the engine,
+         not the engine. It does not answer yet is yellow while it has never
+         answered (nothing is broken in the product itself) and red once it
+         has been up and went away.
+      3. the public edge (``${NOVA_BOTS_PUBLIC_URL}``, default
+         https://bots.alilabsx.com/) — the Cloudflare connector behind
+         ``cloudflared-bots.service``. A 401/403 counts as answered: the
+         app's auth wall proves the origin is alive, the same reasoning P2
+         uses for the gateway. A 5xx, a 404 (hostname not routed) or no
+         answer at all is red.
+
+    Skipped, not failed, when NOVA_BOTS_ENABLED is unset.
+    """
+    global _bots_portal_seen
+
+    name = "P18_bots"
+    if not _bots_enabled():
+        return ProbeResult(name, Status.GREEN, "skipped (NOVA_BOTS_ENABLED unset)", 0.0)
+
+    t0 = time.perf_counter()
+    container = os.environ.get("NOVA_BOTS_CONTAINER", BOTS_CONTAINER_DEFAULT).strip() or BOTS_CONTAINER_DEFAULT
+    portal_urls = [u.strip() for u in os.environ.get("NOVA_BOTS_PORTAL_URL", BOTS_PORTAL_URLS_DEFAULT).split(",") if u.strip()]
+    public_url = os.environ.get("NOVA_BOTS_PUBLIC_URL", BOTS_PUBLIC_URL_DEFAULT).strip()
+
+    running, container_detail = await asyncio.to_thread(_bots_container_state, container)
+
+    portal_ok = False
+    portal_detail = "no portal URL configured"
+    for url in portal_urls:
+        status, detail = await _bots_fetch(url, 3.0)
+        if status == 200:
+            portal_ok = True
+            portal_detail = f"{url} {detail}"
+            break
+        portal_detail = f"{url} {detail}"
+    if portal_urls and not portal_ok:
+        portal_detail = "no portal answered (" + "; ".join(portal_urls) + ")"
+
+    if public_url:
+        edge_status, edge_detail = await _bots_fetch(public_url, 8.0)
+    else:
+        edge_status, edge_detail = None, "no public URL configured"
+
+    latency = (time.perf_counter() - t0) * 1000
+    detail = f"container={container_detail} portal={portal_detail} edge={edge_detail}"
+
+    # 2xx/3xx means the edge routed to the origin; 401/403 is the app's auth
+    # wall, which still proves the origin answered.
+    edge_ok = edge_status is not None and (edge_status < 400 or edge_status in (401, 403))
+    if portal_ok:
+        _bots_portal_seen = True
+
+    _bots_layers.clear()
+    _bots_layers.update(
+        {
+            "container_ok": running is True,
+            "portal_ok": portal_ok,
+            "edge_ok": edge_ok,
+            "portal_urls": portal_urls,
+            "public_url": public_url,
+        }
+    )
+
+    if running is None:
+        return ProbeResult(name, Status.RED, f"container {container} not found — {detail}", latency)
+    if not running:
+        return ProbeResult(name, Status.RED, detail, latency)
+    if not edge_ok:
+        return ProbeResult(name, Status.RED, detail, latency)
+    if not portal_ok:
+        if _bots_portal_seen:
+            return ProbeResult(name, Status.RED, detail, latency)
+        return ProbeResult(name, Status.YELLOW, f"{detail} (portal not up yet)", latency)
+    return ProbeResult(name, Status.GREEN, detail, latency)
+
+
+# ---------------------------------------------------------------------------
 # Auto-fixers
 # ---------------------------------------------------------------------------
 
@@ -1612,6 +1807,87 @@ def fix_tunnel() -> bool:
     return False
 
 
+def _user_unit_restart(unit: str, reason: str) -> bool:
+    """Restart a *user* systemd unit.
+
+    No sudo and no root: these units belong to the same user the daemon runs
+    as, so the daemon's privilege model stays exactly as it is. A user unit
+    that systemd does not know is a failed repair, not a silent success.
+    """
+    log.warning("auto-fix: systemctl --user restart %s (%s)", unit, reason)
+    try:
+        proc = subprocess.run(
+            ["systemctl", "--user", "restart", unit],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+    except (subprocess.TimeoutExpired, FileNotFoundError) as exc:
+        log.error("auto-fix: systemctl --user restart %s failed: %s", unit, exc)
+        return False
+    if proc.returncode != 0:
+        log.error(
+            "auto-fix: systemctl --user restart %s failed (%d): %s",
+            unit,
+            proc.returncode,
+            (proc.stderr or proc.stdout or "").strip()[:200],
+        )
+        return False
+    return True
+
+
+def fix_nova_bots() -> bool:
+    """Heal a red P18_bots.
+
+    Only the product's own *user* units are touched, and never with sudo:
+
+      - the engine container is down → ``systemctl --user restart nova-bots``
+      - the public edge does not answer → ``systemctl --user restart
+        cloudflared-bots`` (and only when the tunnel token is actually set:
+        restarting a connector with no token can never succeed, and a repair
+        that cannot succeed is how this host froze on 2026-08-12)
+      - only the portal is down → this daemon does not own that service. The
+        operator is told and the repair fails, so the circuit breaker backs
+        it off instead of restarting something that is not broken.
+
+    The layer states come from the probe that ran immediately before this
+    call in the same cycle.
+    """
+    layers = _bots_layers or {}
+    container_ok = layers.get("container_ok")
+    portal_ok = layers.get("portal_ok")
+    edge_ok = layers.get("edge_ok")
+
+    if container_ok is False:
+        return _user_unit_restart(BOTS_CONTAINER_UNIT, "the engine container is not running")
+    if edge_ok is False:
+        token_file = Path(
+            os.environ.get("NOVA_BOTS_TUNNEL_TOKEN", BOTS_TUNNEL_TOKEN_DEFAULT)
+        ).expanduser()
+        try:
+            has_token = token_file.is_file() and token_file.stat().st_size > 0
+        except OSError:
+            has_token = False
+        if not has_token:
+            log.error(
+                "ALERT P18_bots: the public edge does not answer, but the tunnel token (%s) is missing or empty — "
+                "restarting the connector cannot succeed. Set it with: %s/nova-bots.sh tunnel-set-token",
+                token_file,
+                os.environ.get("NOVA_BOTS_ROOT", "~/Desktop/Nova-Bots"),
+            )
+            return False
+        return _user_unit_restart(BOTS_TUNNEL_UNIT, "the public hostname does not answer")
+    if portal_ok is False:
+        log.error(
+            "ALERT P18_bots: the portal (%s) does not answer while the engine container and the public edge are up. "
+            "This daemon does not own the portal service — start it yourself: systemctl --user restart nova-bots-portal",
+            ", ".join(layers.get("portal_urls") or []) or BOTS_PORTAL_URLS_DEFAULT,
+        )
+        return False
+    log.warning("auto-fix: P18_bots is red but no layer could be repaired")
+    return False
+
+
 # ---------------------------------------------------------------------------
 # Cycle orchestrator
 # ---------------------------------------------------------------------------
@@ -1661,6 +1937,10 @@ FIX_DISPATCH: dict[str, tuple[Callable[[], bool], str]] = {
     "P12_tunnel": (
         lambda: fix_tunnel(),
         " [tunnel unit reset-failed+restart issued, verified active]",
+    ),
+    "P18_bots": (
+        lambda: fix_nova_bots(),
+        " [nova-bots user unit restarted]",
     ),
 }
 
@@ -1909,6 +2189,7 @@ def build_probe_factories() -> list[tuple[str, Callable[[], Awaitable[ProbeResul
         ("P16_host_bridge", probe_host_bridge),
         ("P17_runs", probe_runs),
         ("P18_disk", probe_disk),
+        ("P18_bots", probe_bots),
     ]
     return probe_factories
 

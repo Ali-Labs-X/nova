@@ -513,6 +513,50 @@ def probe_nova_stack() -> list[dict]:
     return items
 
 
+def probe_nova_bots() -> list[dict]:
+    """Nova Bots — a product registered alongside Nova, not part of it.
+
+    It shares this host and nothing else with Nova: its own compose project
+    (``nova-bots``), its own container and its own user systemd units. The
+    inventory reports only what the host can see of it — the container's
+    state and whether the published port answers. Nothing here reaches into
+    the product, and the product does not reach into Nova.
+    """
+    container = os.environ.get("NOVA_BOTS_CONTAINER", "nova-bots").strip() or "nova-bots"
+    try:
+        port = int(os.environ.get("NOVA_BOTS_PORT", "13080"))
+    except ValueError:
+        port = 13080
+    endpoint = f"http://127.0.0.1:{port}"
+    docker_ps = parse_docker_ps(run(["docker", "ps", "-a", "--format", "{{json .}}"], timeout=20) or "")
+    state = docker_ps.get(container)
+    ok, latency, _err = tcp_probe("127.0.0.1", port)
+
+    health = container_health(state)
+    if health == "healthy" and ok:
+        detail = "container running, port open"
+    elif health == "healthy":
+        health = "degraded"
+        detail = f"container running, port {port} not answering"
+    elif state is None:
+        detail = "container not found"
+    else:
+        detail = state.get("status") or "container not running"
+
+    return [
+        item(
+            "nova_bots",
+            kind="agent_gateway",
+            display_name=f"Nova Bots (:{port})",
+            health=health,
+            detail=detail,
+            endpoint=endpoint,
+            latency_ms=latency,
+            capabilities=[],
+        )
+    ]
+
+
 def probe_llm() -> list[dict]:
     # Ollama, LiteLLM, ...: whatever config.yaml declares as an llm_gateway,
     # with its enabled flag honoured (a disabled service is `disabled`, green).
@@ -651,6 +695,7 @@ def probe_resources() -> list[dict]:
 
 PROBES: list[tuple[str, Callable[[], list[dict]]]] = [
     ("nova_stack", probe_nova_stack),
+    ("nova_bots", probe_nova_bots),
     ("llm", probe_llm),
     ("mail", probe_mail),
     ("business", probe_business),

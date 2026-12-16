@@ -1,0 +1,16 @@
+{
+  "compose_images": {
+    "nova-bots": "nova-bots:local",
+    "nova-bots-web": "nginx:1.29-alpine@sha256:5616878291a2eed594aee8db4dade5878cf7edcb475e59193904b198d9b830de"
+  },
+  "dockerfile_base": [
+    "node:24-bookworm-slim@sha256:c86ecead9e55a5210ac1727de38a4ca840bf03dcaf34dc9749addbf383b1920c"
+  ],
+  "npm": {
+    "ds-bot/dependencies/deep-view": "0.1.0",
+    "ds-bot/devDependencies/@xmldom/xmldom": "0.9.12",
+    "ds-bot/devDependencies/esbuild": "0.28.2",
+    "portal/dependencies/bcryptjs": "3.0.2",
+    "portal/dependencies/pg": "8.16.3"
+  }
+}

@@ -97,10 +97,14 @@ module.exports = {
       // Nova's containers reach them at host.docker.internal:<port>. Bound to
       // 172.17.0.1 only — same "never 0.0.0.0" rule as nova-litellm; upstream
       // auth (API keys/tokens) is untouched. Watchdog probe P16_host_bridge
-      // auto-heals this app. Ports: NOVA_HOST_BRIDGE_PORTS in the script.
+      // auto-heals this app (it checks the first port, so keep 18789 first).
+      // 13081 is the Nova Bots portal: it listens on 127.0.0.1 only and the
+      // nova-bots-web container reaches it at host.docker.internal:13081.
       name: "nova-host-bridge",
       script: `${require("path").resolve(__dirname, "scripts/host-bridge.sh")}`,
       interpreter: "none",
+      // 11434 is Ollama once it listens on 127.0.0.1 (see its systemd override).
+      env: { NOVA_HOST_BRIDGE_PORTS: "18789 8080 4800 3008 13081 11434" },
       cwd: __dirname,
       autorestart: true,
       max_restarts: 10,
@@ -172,6 +176,37 @@ module.exports = {
       log_date_format: "YYYY-MM-DD HH:mm:ss Z",
     },
     {
+      // Keeps the Nova Bots product alive and observable.
+      //
+      // Nova Bots is a separate product (~/Desktop/Nova-Bots): its own
+      // compose project, its own container and its own *user* systemd units
+      // (nova-bots.service, nova-bots-portal.service, cloudflared-bots.service).
+      // This app is the same kind of sidecar supervisor as
+      // scripts/pm2-cloudflared-nova.sh, one privilege level down — no root,
+      // no sudo: it nudges the user units back up when they are down, tails
+      // their journal into PM2's logs and emits a heartbeat every 30s, so
+      // `pm2 list` shows the product the way it shows everything else.
+      //
+      // The script path lives here, next to the other pm2 wrappers, so this
+      // entry can never become the "unstartable entry" the header warns
+      // about; the product's own location is configuration (NOVA_BOTS_ROOT),
+      // not code.
+      name: "nova-bots-ops",
+      script: `${require("path").resolve(__dirname, "scripts/pm2-nova-bots.sh")}`,
+      interpreter: "none",
+      cwd: __dirname,
+      env: {
+        NOVA_BOTS_ROOT: `${require("path").join(require("os").homedir(), "Desktop/Nova-Bots")}`,
+      },
+      autorestart: true,
+      max_restarts: 5,
+      restart_delay: 10000,
+      kill_timeout: 10000,
+      out_file: `${require("path").join(require("os").homedir(), ".pm2/logs/nova-bots-ops-out.log")}`,
+      error_file: `${require("path").join(require("os").homedir(), ".pm2/logs/nova-bots-ops-error.log")}`,
+      log_date_format: "YYYY-MM-DD HH:mm:ss Z",
+    },
+    {
       // Keeps the Nova Ops gate status files fresh.
       //
       // The gate producers write JSON that the operator console reads. Without
@@ -196,6 +231,19 @@ module.exports = {
         NOVA_GATE_HOST_INTERVAL: "300",
         NOVA_GATE_DRIFT_INTERVAL: "900",
         NOVA_GATE_CI_INTERVAL: "21600",
+        // The Nova Bots regression gate: a separate product on this host
+        // (~/Desktop/Nova-Bots) that Nova Ops watches. Every target it needs
+        // is configuration, not code, so the same gate works on a host
+        // where the product lives somewhere else — or not at all.
+        NOVA_GATE_NOVA_BOTS_INTERVAL: "600",
+        NOVA_BOTS_ENABLED: "1",
+        NOVA_BOTS_ROOT: `${require("path").join(require("os").homedir(), "Desktop/Nova-Bots")}`,
+        NOVA_BOTS_CONTAINER: "nova-bots",
+        NOVA_BOTS_WEB_CONTAINER: "nova-bots-web",
+        NOVA_BOTS_PUBLIC_URL: "https://bots.alilabsx.com/",
+        NOVA_BOTS_WEB_URL: "http://127.0.0.1:13080/",
+        NOVA_BOTS_PORTAL_HEALTH: "http://127.0.0.1:13081/health",
+        NOVA_BOTS_ENGINE_URL: "http://127.0.0.1:13083/api/bot",
       },
     },
     {
@@ -270,6 +318,22 @@ module.exports = {
         // Re-enable by removing a name here once the service is back.
         HEALTHCHECK_DISABLED_PROBES:
           "P4_local_llm_gateway,P5_llama_loopback,P6_llama_vram,P9_bridge,P10_litellm,P11_dify",
+        // Nova Bots (a separate product, ~/Desktop/Nova-Bots) is registered
+        // with Nova Ops, so the watchdog can see it: the engine container,
+        // the portal front door and the public hostname. The probe is off
+        // unless this deployment says so — the daemon is generic and knows
+        // nothing about specific products — and every target it needs comes
+        // from the environment.
+        // P18_bots auto-fixes with the product's own *user* units
+        // (systemctl --user restart nova-bots / cloudflared-bots); it never
+        // uses sudo, so the daemon's privilege model is unchanged.
+        NOVA_BOTS_ENABLED: "1",
+        NOVA_BOTS_CONTAINER: "nova-bots",
+        // The portal listens on 13081 (its own default). 13082 stays in the
+        // list as a second candidate: a comma-separated list, and the probe
+        // takes the first URL that answers.
+        NOVA_BOTS_PORTAL_URL: "http://127.0.0.1:13081/health,http://127.0.0.1:13082/health",
+        NOVA_BOTS_PUBLIC_URL: "https://bots.alilabsx.com/",
         // Binary-attestation probe — left unset by default. To enable:
         //   WATCHDOG_ATTESTATION_BINARY_PATH=/path/to/binary
         //   WATCHDOG_ATTESTATION_CONSTITUTION_PATH=/path/to/constitution
